@@ -12,7 +12,6 @@ import io
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -25,6 +24,7 @@ from uuid import uuid4
 from scripts.tenant_context import (
     ContextError, check_evidence_tenant, create_context, require_case_context, write_case_file,
 )
+from tests import assert_private_mode, remove_test_tree, symlink_or_skip
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -32,6 +32,7 @@ STUBS = Path(__file__).resolve().parent / "fixtures" / "offline_stubs"
 COPIED = (
     "enrich_ips.py",
     "scripts/tenant_context.py",
+    "scripts/_windows_filesystem.py",
     "scripts/generate_report_from_json.py",
     "scripts/investigator.py",
     "scripts/report_generator.py",
@@ -54,7 +55,7 @@ class MiniRepo(unittest.TestCase):
         # Keep test material inside the project, never the system temporary directory.
         self.root = Path.cwd() / (".legacy-writers-test-" + uuid4().hex)
         self.root.mkdir(mode=0o700)
-        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(remove_test_tree, self.root)
         for name in COPIED:
             (self.root / name).parent.mkdir(exist_ok=True)
             shutil.copy2(SOURCE / name, self.root / name)
@@ -139,7 +140,7 @@ class GenerateReportTests(MiniRepo):
         self.assertEqual((copy["tenant_id"], copy["case_id"]), (TENANT_A, "case-1"))
         self.assertIn("enrichment_metadata", copy)
         for path in (report, enriched):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            assert_private_mode(self, path, 0o600)
 
     def test_evidence_from_another_tenant_is_refused(self):
         self.write_config()
@@ -221,7 +222,7 @@ class EnrichIpsTests(MiniRepo):
         self.assertIn(self.IP, report.read_text(encoding="utf-8"))
         self.assertFalse((self.root / "temp").exists())
         for path in (results, report):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            assert_private_mode(self, path, 0o600)
 
     def test_file_input_must_match_the_case_tenant(self):
         self.write_config()
@@ -285,7 +286,7 @@ class SharedHelperTests(MiniRepo):
         context, case_dir = self.case()
         path = write_case_file(self.root, context, "result.json", "{}")
         self.assertEqual(path.resolve(), (case_dir / "result.json").resolve())
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        assert_private_mode(self, path, 0o600)
         with self.assertRaisesRegex(ContextError, "already exists"):
             write_case_file(self.root, context, "result.json", "overwritten")
         self.assertEqual(path.read_text(encoding="utf-8"), "{}")
@@ -300,7 +301,7 @@ class SharedHelperTests(MiniRepo):
         context, case_dir = self.case("alpha", WORKSPACE_A)
         _, other_dir = self.case("beta", WORKSPACE_B)
         case_dir.rename(case_dir.with_name("moved"))
-        case_dir.symlink_to(other_dir, target_is_directory=True)
+        symlink_or_skip(self, case_dir, other_dir, directory=True)
         with self.assertRaises(ContextError):
             write_case_file(self.root, context, "result.json", "{}")
         self.assertFalse((other_dir / "result.json").exists())

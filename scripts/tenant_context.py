@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -19,6 +19,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
+
+if __package__:
+    from ._windows_filesystem import WindowsDirectory
+else:
+    from _windows_filesystem import WindowsDirectory
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -418,13 +423,34 @@ def _report_dir(profile: str, case_id: str) -> str:
 
 @contextmanager
 def _directory(root: Path, parts: tuple[str, ...], *, create: bool = False,
-               exclusive_last: bool = False) -> Iterator[int]:
-    """Walk with directory descriptors: reject symlinks, including concurrent swaps."""
+               exclusive_last: bool = False) -> Iterator[int | WindowsDirectory]:
+    """Pin each component by descriptor/handle, never following redirected children."""
+    for part in parts:
+        if part in {"", ".", ".."} or "/" in part or "\\" in part:
+            raise ContextError("Unsafe path component")
+    if os.name == "nt":
+        try:
+            with ExitStack() as stack:
+                directory = stack.enter_context(WindowsDirectory.root(root))
+                for index, part in enumerate(parts):
+                    try:
+                        directory = stack.enter_context(directory.child(
+                            part, create=create,
+                            exclusive=exclusive_last and index == len(parts) - 1))
+                    except FileExistsError:
+                        raise ContextError(
+                            "Investigation run already exists; choose a new case/run ID") from None
+                yield directory
+        except OSError:
+            raise ContextError("Unsafe, missing, or inaccessible report path") from None
+        return
+    if (not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW"))
+            or not {os.open, os.mkdir, os.unlink}.issubset(os.supports_dir_fd)
+            or os.listdir not in os.supports_fd):
+        raise ContextError("Secure case I/O requires native Windows handles or POSIX directory descriptors")
     fd = os.open(root.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for index, part in enumerate(parts):
-            if part in {"", ".", ".."} or "/" in part or "\\" in part:
-                raise ContextError("Unsafe path component")
             if create:
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=fd)
@@ -439,6 +465,42 @@ def _directory(root: Path, parts: tuple[str, ...], *, create: bool = False,
         raise ContextError("Unsafe, missing, or inaccessible report path") from None
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _subdirectory(directory: int | WindowsDirectory, name: str, *,
+                  create: bool = False) -> Iterator[int | WindowsDirectory]:
+    if isinstance(directory, WindowsDirectory):
+        with directory.child(name, create=create) as child:
+            yield child
+        return
+    if create:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=directory)
+        except FileExistsError:
+            pass
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        yield child
+    finally:
+        os.close(child)
+
+
+def _open_file(directory: int | WindowsDirectory, name: str, *,
+               create: bool = False, mode: int = 0o600) -> int:
+    if isinstance(directory, WindowsDirectory):
+        return directory.open_file(name, create=create, mode=mode)
+    # Nonblocking reads keep planted FIFOs from hanging POSIX readers.
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL) if create else (
+        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    return os.open(name, flags | os.O_NOFOLLOW, mode, dir_fd=directory)
+
+
+def _unlink_file(directory: int | WindowsDirectory, name: str) -> None:
+    if isinstance(directory, WindowsDirectory):
+        directory.unlink(name)
+    else:
+        os.unlink(name, dir_fd=directory)
 
 
 def _check_context(context: InvestigationContext) -> None:
@@ -498,11 +560,20 @@ def context_path(repo_root: str | Path, context: InvestigationContext) -> Path:
 
 
 @contextmanager
-def open_report_directory(repo_root: str | Path, context: InvestigationContext) -> Iterator[int]:
-    """Yield a safe dir_fd; consumers should exclusive-create relative leaf names."""
+def _case_directory(repo_root: str | Path, context: InvestigationContext
+                    ) -> Iterator[int | WindowsDirectory]:
     _check_context(context)
-    with _directory(Path(repo_root), tuple(context.report_dir.split("/"))) as fd:
-        yield fd
+    with _directory(Path(repo_root), tuple(context.report_dir.split("/"))) as directory:
+        yield directory
+
+
+@contextmanager
+def open_report_directory(repo_root: str | Path, context: InvestigationContext) -> Iterator[int]:
+    """Yield a POSIX dir_fd; portable consumers should use write_case_file."""
+    with _case_directory(repo_root, context) as directory:
+        if not isinstance(directory, int):
+            raise ContextError("Raw directory descriptors are POSIX-only; use write_case_file on Windows")
+        yield directory
 
 
 def create_context(
@@ -555,8 +626,7 @@ def create_context(
     content = json.dumps(context.to_dict(), indent=2, sort_keys=True) + "\n"
     with _directory(Path(repo_root), tuple(context.report_dir.split("/")),
                     create=True, exclusive_last=True) as directory:
-        fd = os.open("context.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o400, dir_fd=directory)
+        fd = _open_file(directory, "context.json", create=True, mode=0o400)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(content)
             stream.flush()
@@ -605,7 +675,7 @@ def load_context(path: str | Path, repo_root: str | Path = REPO_ROOT) -> Investi
     _slug(parts[3], "case_id")
     try:
         with _directory(root, parts[:-1]) as directory:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            fd = _open_file(directory, parts[-1])
             with os.fdopen(fd, encoding="utf-8") as stream:
                 raw = _object(json.load(stream), "context")
     except (OSError, TypeError, ValueError):
@@ -935,13 +1005,13 @@ def _validate_record(raw: object, context: InvestigationContext, now: datetime,
     return dict(values, detail=_detail(values["detail"]))
 
 
-def _load_record(directory: int, entry: str, context: InvestigationContext, now: datetime) -> "dict | None":
+def _load_record(directory: int | WindowsDirectory, entry: str, context: InvestigationContext,
+                 now: datetime) -> "dict | None":
     match = LEDGER_NAME.fullmatch(entry)
     if match is None:
         return None
     try:
-        # O_NONBLOCK keeps a planted FIFO from hanging the reader.
-        fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=directory)
+        fd = _open_file(directory, entry)
     except OSError:
         return None
     try:
@@ -965,20 +1035,18 @@ def read_ledger(repo_root: "str | Path", context: InvestigationContext,
     moment = now or datetime.now(timezone.utc)
     records: dict = {}
     ignored = 0
-    with open_report_directory(repo_root, context) as case_fd:
+    with _case_directory(repo_root, context) as case_fd:
         try:
-            directory = os.open("ledger", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=case_fd)
+            with _subdirectory(case_fd, "ledger") as directory:
+                entries = directory.names() if isinstance(directory, WindowsDirectory) else os.listdir(directory)
+                for entry in sorted(entries):
+                    record = _load_record(directory, entry, context, moment)
+                    if record is None:
+                        ignored += 1
+                    else:
+                        records[record["capability"]] = dict(record, file=entry)
         except FileNotFoundError:
             return records, ignored
-        try:
-            for entry in sorted(os.listdir(directory)):
-                record = _load_record(directory, entry, context, moment)
-                if record is None:
-                    ignored += 1
-                else:
-                    records[record["capability"]] = dict(record, file=entry)
-        finally:
-            os.close(directory)
     return records, ignored
 
 
@@ -1036,18 +1104,12 @@ def _write_unique(repo_root: "str | Path", context: InvestigationContext, subdir
                   suffix: str, content: str, now: datetime) -> str:
     """Exclusive-create `<stamp>-<suffix>` (0400) in a private subdirectory of the case."""
     moment = now
-    with open_report_directory(repo_root, context) as case_fd:
-        try:
-            os.mkdir(subdir, mode=0o700, dir_fd=case_fd)
-        except FileExistsError:
-            pass
-        directory = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=case_fd)
-        try:
+    with _case_directory(repo_root, context) as case_fd:
+        with _subdirectory(case_fd, subdir, create=True) as directory:
             for _ in range(100):
                 name = f"{_stamp(moment)}-{suffix}"
                 try:
-                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 0o400, dir_fd=directory)
+                    fd = _open_file(directory, name, create=True, mode=0o400)
                 except FileExistsError:
                     moment += timedelta(microseconds=1)
                     continue
@@ -1056,8 +1118,6 @@ def _write_unique(repo_root: "str | Path", context: InvestigationContext, subdir
                     stream.flush()
                     os.fsync(stream.fileno())
                 return name
-        finally:
-            os.close(directory)
     raise ContextError("Unable to allocate a unique file name")
 
 
@@ -1300,10 +1360,9 @@ def write_case_file(repo_root: "str | Path", context: InvestigationContext, name
     if not WRITER_NAME.match(name) or name == "context.json":
         raise ContextError("Output must be a plain .json, .html or .txt file name other than context.json")
     data = content if isinstance(content, bytes) else content.encode("utf-8")
-    with open_report_directory(repo_root, context) as directory:
+    with _case_directory(repo_root, context) as directory:
         try:
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                         mode, dir_fd=directory)
+            fd = _open_file(directory, name, create=True, mode=mode)
         except FileExistsError:
             raise ContextError("Output already exists in the case directory; retry for a new name") from None
         try:
@@ -1312,7 +1371,7 @@ def write_case_file(repo_root: "str | Path", context: InvestigationContext, name
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
-            os.unlink(name, dir_fd=directory)
+            _unlink_file(directory, name)
             raise
     return Path(repo_root).resolve() / context.report_dir / name
 

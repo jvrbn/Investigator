@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import unittest
 from dataclasses import FrozenInstanceError, asdict, replace
@@ -14,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 from scripts import tenant_context as tc
+from tests import assert_private_mode, remove_test_tree, symlink_or_skip, try_symlink
 
 
 TENANT = "11111111-1111-4111-8111-111111111111"
@@ -43,7 +43,7 @@ class ContextTestCase(unittest.TestCase):
         # All scratch data stays under the repository, never system temp directories.
         self.root = Path(__file__).resolve().parents[1] / (".tenant-context-test-" + uuid4().hex)
         self.root.mkdir(mode=0o700)
-        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(remove_test_tree, self.root)
         self.config = self.root / "config.json"
         self.write_config({"tenants": {"example": profile()}})
 
@@ -133,7 +133,7 @@ class TenantContextTests(ContextTestCase):
         self.assertEqual(context, tc.load_context(tc.context_path(self.root, context), self.root))
         modified = replace(context, lookback_days=30)
         self.assertFalse(self.validate(modified)["ok"])
-        self.assertFalse(tc.context_path(self.root, context).stat().st_mode & 0o222)
+        assert_private_mode(self, tc.context_path(self.root, context), 0o400)
 
     def test_configuration_change_cannot_rebind_existing_context(self):
         context = self.create()
@@ -202,11 +202,14 @@ class TenantContextTests(ContextTestCase):
     def test_symlink_escape_rejected_on_create_and_load(self):
         outside = self.root / "outside"
         outside.mkdir()
-        (self.root / "reports").symlink_to(outside, target_is_directory=True)
+        symlink_or_skip(self, self.root / "reports", outside, directory=True)
         with self.assertRaises(tc.ContextError):
             self.create()
         self.assertEqual(list(outside.iterdir()), [])
-        (self.root / "reports").unlink()
+        if os.name == "nt":
+            (self.root / "reports").rmdir()
+        else:
+            (self.root / "reports").unlink()
         context = self.create()
         path = tc.context_path(self.root, context)
         os.chmod(path, 0o600)
@@ -214,7 +217,7 @@ class TenantContextTests(ContextTestCase):
         path.unlink()
         target = outside / "context.json"
         target.write_text(original)
-        path.symlink_to(target)
+        symlink_or_skip(self, path, target)
         with self.assertRaises(tc.ContextError):
             tc.load_context(path, self.root)
 
@@ -245,6 +248,7 @@ class TenantContextTests(ContextTestCase):
         for source in ("data_lake", "graph", "triage"):
             self.assertEqual(result["sources"][source]["status"], "unverified")
 
+    @unittest.skipIf(os.name == "nt", "Raw directory descriptors are a POSIX-only API")
     def test_safe_report_directory_fd(self):
         context = self.create()
         with tc.open_report_directory(self.root, context) as fd:
@@ -252,6 +256,17 @@ class TenantContextTests(ContextTestCase):
                               0o600, dir_fd=fd)
             os.close(file_fd)
         self.assertTrue((tc.context_path(self.root, context).parent / "evidence.json").is_file())
+
+    def test_portable_case_writer_cleans_up_failed_writes(self):
+        context = self.create()
+        with patch.object(tc.os, "fsync", side_effect=OSError("simulated flush failure")):
+            with self.assertRaises(tc.ContextError):
+                tc.write_case_file(self.root, context, "partial.json", "partial", mode=0o400)
+        path = tc.context_path(self.root, context).parent / "partial.json"
+        self.assertFalse(path.exists())
+        tc.write_case_file(self.root, context, "partial.json", "complete", mode=0o400)
+        self.assertEqual(path.read_text(), "complete")
+        assert_private_mode(self, path, 0o400)
 
     def test_triage_requires_matching_declared_home_tenant(self):
         config = profile()
@@ -681,15 +696,18 @@ class CapabilityLedgerTests(ContextTestCase):
             self.plant(context, at=later(), text=text)
         elsewhere = self.root / "elsewhere.json"
         elsewhere.write_text(control.read_text())
-        (directory / f"{stamp(later())}-tenant_identity.json").symlink_to(elsewhere)
-        os.mkfifo(directory / f"{stamp(later())}-tenant_identity.json")
+        extras = 3
+        if try_symlink(directory / f"{stamp(later())}-tenant_identity.json", elsewhere):
+            extras += 1
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(directory / f"{stamp(later())}-tenant_identity.json")
+            extras += 1
         (directory / f"{stamp(later())}-tenant_identity.json.bak").write_text(control.read_text())
         # Nesting deep enough to exhaust the parser's recursion budget inside the size cap.
         self.plant(context, at=later(), text="[" * 4000 + "]" * 4000)
         # Full-width digits would satisfy a Unicode-aware \d and sort after every real stamp.
         wide = {ord(digit): ord(digit) + 0xFF10 - ord("0") for digit in "0123456789"}
         self.plant(context, name=stamp(later()).translate(wide) + "-tenant_identity.json")
-        extras = 5
         ready = tc.readiness(context, repo_root=self.root)
         entry = ready["capabilities"]["tenant_identity"]
         self.assertEqual((entry["status"], entry["detail"]), ("verified", "control"))
@@ -779,8 +797,9 @@ class CapabilityLedgerTests(ContextTestCase):
         self.assertEqual(len(set(names)), 2)
         directory = self.ledger(context)
         self.assertEqual(sorted(path.name for path in directory.iterdir()), sorted(names))
-        self.assertEqual({path.stat().st_mode & 0o777 for path in directory.iterdir()}, {0o400})
-        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        for path in directory.iterdir():
+            assert_private_mode(self, path, 0o400)
+        assert_private_mode(self, directory, 0o700)
         self.assertEqual(self.entry(context, "tenant_identity", now=moment)["detail"], "two")
         with self.assertRaises(tc.ContextError):
             tc._record_check(context, repo_root=self.root, capability="tenant_identity", status="verified",
@@ -790,7 +809,7 @@ class CapabilityLedgerTests(ContextTestCase):
         context = self.create()
         outside = self.root / "outside"
         outside.mkdir()
-        self.ledger(context).symlink_to(outside, target_is_directory=True)
+        symlink_or_skip(self, self.ledger(context), outside, directory=True)
         with self.assertRaises(tc.ContextError):
             tc._record_check(context, repo_root=self.root, capability="tenant_identity",
                              status="verified", method="cli_probe", detail="one")
@@ -881,7 +900,7 @@ class WorkspaceQueryTests(ContextTestCase):
         self.assertEqual(command[command.index("--resource") + 1], "https://api.loganalytics.io")
         path = self.root / summary["evidence_path"]
         self.assertEqual(path.parent, tc.context_path(self.root, self.context).parent / "evidence")
-        self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+        assert_private_mode(self, path, 0o400)
         evidence = json.loads(path.read_text())
         self.assertEqual(
             {key: evidence[key] for key in ("kind", "profile", "tenant_id", "workspace_id", "case_id",
@@ -941,14 +960,17 @@ class WorkspaceQueryTests(ContextTestCase):
         outside = self.root.parent / (".tenant-context-outside-" + uuid4().hex + ".kql")
         outside.write_text("print 1")
         self.addCleanup(outside.unlink)
-        (self.root / "link.kql").symlink_to(outside)
+        linked = try_symlink(self.root / "link.kql", outside)
         (self.root / "notes.txt").write_text("print 1")
         (self.root / "dir.kql").mkdir()
         (self.root / "big.kql").write_text("x" * (tc.MAX_QUERY_BYTES + 1))
         (self.root / "binary.kql").write_bytes(b"\xff\xfe")
         (self.root / "empty.kql").write_text("  \n")
-        for path in (outside, "link.kql", "notes.txt", "dir.kql", "big.kql", "binary.kql",
-                     "empty.kql", "missing.kql", "../escape.kql"):
+        invalid = [outside, "notes.txt", "dir.kql", "big.kql", "binary.kql",
+                   "empty.kql", "missing.kql", "../escape.kql"]
+        if linked:
+            invalid.append("link.kql")
+        for path in invalid:
             with self.subTest(path=str(path)), patch.object(tc, "_post_json") as post:
                 with self.assertRaises(tc.ContextError):
                     self.run_query(path)
@@ -968,6 +990,86 @@ class WorkspaceQueryTests(ContextTestCase):
         self.assertNotIn("rows", result)
         code, result = self.cli("query", path, "--kql-file", "missing.kql", "--name", "signins")
         self.assertEqual((code, result["ok"]), (1, False))
+
+
+@unittest.skipUnless(os.name == "nt", "Native Windows filesystem regression tests")
+class WindowsFilesystemTests(ContextTestCase):
+    def junction(self, path, target):
+        source = str(path).replace("'", "''")
+        destination = str(target).replace("'", "''")
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             f"New-Item -ItemType Junction -Path '{source}' -Target '{destination}' "
+             "-ErrorAction Stop | Out-Null"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_junction_redirection_and_windows_device_aliases_are_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        reports = self.root / "reports"
+        self.junction(reports, outside)
+        with self.assertRaises(tc.ContextError):
+            self.create()
+        self.assertEqual(list(outside.iterdir()), [])
+        reports.rmdir()
+
+        context = self.create()
+        path = tc.context_path(self.root, context)
+        for directory in (path.parent, path.parent.parent, reports):
+            assert_private_mode(self, directory, 0o700)
+        for name in ("con", "aux", "com1"):
+            with self.subTest(name=name), self.assertRaises(tc.ContextError):
+                self.create(case_id=name)
+        with self.assertRaises(tc.ContextError):
+            tc.write_case_file(self.root, context, "NUL.json", "must not reach a device")
+
+        original = path.read_text()
+        path.parent.rename(path.parent.with_name("moved"))
+        (outside / "context.json").write_text(original)
+        self.junction(path.parent, outside)
+        with self.assertRaises(tc.ContextError):
+            tc.load_context(path, self.root)
+        with self.assertRaises(tc.ContextError):
+            tc.write_case_file(self.root, context, "escaped.json", "{}")
+        self.assertEqual([entry.name for entry in outside.iterdir()], ["context.json"])
+
+    def test_open_directory_chain_blocks_swaps_and_releases_handles(self):
+        context = self.create()
+        case = tc.context_path(self.root, context).parent
+        with self.assertRaisesRegex(RuntimeError, "interrupt"):
+            with tc._case_directory(self.root, context):
+                for directory in (self.root / "reports", case.parent, case):
+                    with self.subTest(directory=directory.name), self.assertRaises(OSError):
+                        directory.rename(directory.with_name(directory.name + "-swapped"))
+                raise RuntimeError("interrupt")
+        moved = case.with_name("moved")
+        case.rename(moved)
+        moved.rename(case)
+        self.assertEqual(tc.load_context(case / "context.json", self.root), context)
+
+    def test_ledger_enumeration_spans_buffers_and_rejects_junctions(self):
+        context = self.create()
+        tc._record_check(context, repo_root=self.root, capability="tenant_identity",
+                         status="verified", method="cli_probe", detail="control")
+        ledger = tc.context_path(self.root, context).parent / "ledger"
+        for index in range(400):
+            (ledger / f"ignored-{index:04}-{'x' * 70}-\u03b1.json").write_text("{}")
+        ready = tc.readiness(context, repo_root=self.root)
+        self.assertEqual(ready["ignored_records"], 400)
+        self.assertEqual(ready["usable"], ["tenant_identity"])
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        ledger.rename(ledger.with_name("moved-ledger"))
+        self.junction(ledger, outside)
+        with self.assertRaises(tc.ContextError):
+            tc.readiness(context, repo_root=self.root)
+        with self.assertRaises(tc.ContextError):
+            tc._record_check(context, repo_root=self.root, capability="tenant_identity",
+                             status="verified", method="cli_probe", detail="must not escape")
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 class TenantToolingTests(ContextTestCase):
@@ -1204,7 +1306,8 @@ class SharedFixtureTests(ContextTestCase):
                 self.make(case_id="x-01", hunt_id=hunt_id, window_end=end)
         for child in windows["children"]:
             with self.subTest(child=child["case_id"]):
-                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                if (self.root / "reports").exists():
+                    remove_test_tree(self.root / "reports")
                 context = self.make(case_id=child["case_id"], hunt_id=child["hunt_id"], window_end=end)
                 self.assertEqual(context.window.end_utc, end)
         for case_id in windows["invalid_child_case_ids"]:

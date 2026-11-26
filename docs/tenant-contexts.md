@@ -170,9 +170,11 @@ create a new context instead. The fields are:
 Contexts are frozen dataclasses, including nested workspaces and connections.
 Create exclusively creates the run directory and manifest; existing runs are
 never overwritten or reused. The manifest is owner-readable, not writable
-(`0400`); created directories use `0700`. Paths are repository-rooted and
-directory-descriptor traversal rejects symlinks, traversal and concurrent symlink
-swaps. Legacy `output_dir` cannot override this routing.
+(`0400` on POSIX; a read-only attribute and protected owner-only DACL on Windows).
+Created directories use `0700` on POSIX and protected owner-only DACLs on Windows.
+Paths are repository-rooted; descriptor/handle-relative traversal rejects symlinks,
+Windows junctions and other reparse points, traversal and concurrent path swaps.
+Legacy `output_dir` cannot override this routing.
 
 Loading checks the exact file location and schema; validation also checks the
 persisted record and current selected profile. Changes to a profile's tenant,
@@ -181,9 +183,14 @@ require a **new run**, not rebinding the old one.
 
 This is application-level immutability, **not tamper-proof storage**. A filesystem
 owner can change permissions, alter or delete files; use access controls and
-audited/append-only storage where stronger guarantees are required. The safe
-directory-descriptor implementation targets POSIX systems supporting `O_NOFOLLOW`
-and `dir_fd`; it must not be weakened to follow symlinks on other platforms.
+audited/append-only storage where stronger guarantees are required. POSIX uses `O_NOFOLLOW` and `dir_fd`. Native Windows uses standard-library `ctypes`
+bindings to `NtCreateFile`, opening each child relative to a pinned directory handle,
+rejecting reparse points and withholding write/delete sharing while handles are open.
+Ledger enumeration and failed-write cleanup also use handles, not unchecked paths.
+No WSL or additional Python packages are needed. Filesystems that cannot provide
+the required handle operations or access controls fail closed; there is no
+path-based fallback. The local-agent evidence importer still requires POSIX for
+its separate input-file safeguards.
 
 ## Collection window and hunts
 
@@ -346,7 +353,8 @@ repo_root=..., capabilities=None, hunt_id=None, window_end=None) -> Investigatio
 `context_path(repo_root, context) -> Path`,
 `validate_context(context, config_path=..., *, repo_root=..., validate_live=False)
 -> dict`, and `open_report_directory(repo_root, context)` yielding a safe integer
-directory descriptor. `context.to_dict()` or `dataclasses.asdict(context)` gives
+directory descriptor on POSIX only (Windows callers should use `write_case_file`).
+`context.to_dict()` or `dataclasses.asdict(context)` gives
 the JSON schema; `context.workspace_id` aliases `context.workspace.id` (or `None`).
 
 Capability and evidence helpers (schema v2 contexts only):
@@ -360,9 +368,10 @@ config_path=None)` (returns `None` only when no registry is configured; with a r
 demands a valid context), `check_evidence_tenant(data, context)` and
 `write_case_file(repo_root, context, name, content, *, mode=0o600)`, which exclusive-creates
 `name` (`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}.json|html|txt`, never `context.json`) in the case
-directory through directory descriptors.
+directory through pinned directory descriptors or native Windows handles.
 
-Evidence writers should use `write_case_file`, or `open_report_directory` plus relative
+Portable evidence writers should use `write_case_file`. POSIX-only writers may use
+`open_report_directory` plus relative
 safe leaf names with `os.open(..., dir_fd=fd, O_CREAT | O_EXCL | O_NOFOLLOW, mode=0o600)`.
 Do not merely concatenate untrusted evidence names onto `report_dir`.
 
